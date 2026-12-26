@@ -1203,6 +1203,9 @@ pub const Application = extern struct {
         self.syncActionAccelerator("win.reset", .{ .reset = {} });
         self.syncActionAccelerator("win.clear", .{ .clear_screen = {} });
         self.syncActionAccelerator("win.prompt-title", .{ .prompt_surface_title = {} });
+        // The search entry has focus while navigating results, so the
+        // terminal's key event controller won't see this binding.
+        self.syncActionAccelerator("win.open-matching", .open_matching);
         self.syncActionAccelerator("split-tree.new-split::left", .{ .new_split = .left });
         self.syncActionAccelerator("split-tree.new-split::right", .{ .new_split = .right });
         self.syncActionAccelerator("split-tree.new-split::up", .{ .new_split = .up });

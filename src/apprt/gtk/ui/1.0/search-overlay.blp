@@ -30,6 +30,7 @@ template $GhosttySearchOverlay: Adw.Bin {
         width-chars: 20;
         hexpand: true;
         stop-search => $stop_search();
+        changed => $entry_changed();
         search-changed => $search_changed();
         next-match => $next_match();
         previous-match => $previous_match();

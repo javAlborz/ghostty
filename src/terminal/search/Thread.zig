@@ -263,6 +263,21 @@ fn drainMailbox(self: *Thread) !void {
                 try self.changeNeedle(v.slice());
             },
             .select => |v| try self.select(v),
+            .request_selection => |id| {
+                // Process requests in the same order as query and navigation
+                // changes. Only the search thread can read these results.
+                const cb = self.opts.event_cb orelse continue;
+                const s = if (self.search) |*s| s else continue;
+                const screen = s.activeScreenSearch() orelse continue;
+                const match = screen.selectedMatch() orelse continue;
+                cb(.{ .selection = .{
+                    .id = id,
+                    .key = s.active_key,
+                    .generation = s.screen_generations.get(s.active_key).?,
+                    .highlight = match,
+                    .needle = s.needle(),
+                } }, self.opts.event_userdata);
+            },
         }
     }
 }
@@ -536,6 +551,9 @@ pub const Message = union(enum) {
 
     /// Select a search result.
     select: ScreenSearch.Select,
+
+    /// Return the current selection, if any, with this caller-supplied ID.
+    request_selection: usize,
 };
 
 /// Events that can be emitted from the search thread. The caller
@@ -553,9 +571,22 @@ pub const Event = union(enum) {
     /// Selected match changed.
     selected_match: ?SelectedMatch,
 
+    /// Response to request_selection. Both the needle and highlight are
+    /// borrowed until the callback returns. Validate the page serials and
+    /// screen generation under the terminal lock before using any pins.
+    selection: Selection,
+
     /// Matches in the viewport have changed. The memory is owned by the
     /// search thread and is only valid during the callback.
     viewport_matches: []const FlattenedHighlight,
+
+    pub const Selection = struct {
+        id: usize,
+        key: ScreenSet.Key,
+        generation: usize,
+        highlight: FlattenedHighlight,
+        needle: []const u8,
+    };
 
     pub const SelectedMatch = struct {
         idx: usize,
@@ -589,6 +620,8 @@ const TestUserData = struct {
     reset: std.Io.Event = .unset,
     total: usize = 0,
     selected: ?Event.SelectedMatch = null,
+    requested: ?usize = null,
+    requested_x: usize = 0,
     viewport: []FlattenedHighlight = &.{},
 
     fn deinit(self: *Self) void {
@@ -603,6 +636,10 @@ const TestUserData = struct {
             .complete => ud.reset.set(global.io()),
             .total_matches => |v| ud.total = v,
             .selected_match => |v| ud.selected = v,
+            .selection => |v| {
+                ud.requested = v.id;
+                ud.requested_x = v.highlight.top_x;
+            },
             .viewport_matches => |v| {
                 for (ud.viewport) |*hl| hl.deinit(testing.allocator);
                 testing.allocator.free(ud.viewport);
@@ -618,6 +655,49 @@ const TestUserData = struct {
         }
     }
 };
+
+test "open_matching requests follow navigation and require a selected match" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    var mutex: std.Io.Mutex = .init;
+    var t: Terminal = try .init(io, alloc, .{ .cols = 40, .rows = 2 });
+    defer t.deinit(alloc);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("one two one");
+
+    var ud: TestUserData = .{};
+    defer ud.deinit();
+    var thread: Thread = try .init(alloc, .{
+        .mutex = &mutex,
+        .terminal = &t,
+        .event_cb = &TestUserData.callback,
+        .event_userdata = &ud,
+    });
+    defer thread.deinit();
+
+    try thread.changeNeedle("one");
+    _ = thread.mailbox.push(io, .{ .request_selection = 1 }, .forever);
+    try thread.drainMailbox();
+    try testing.expectEqual(null, ud.requested);
+
+    _ = thread.mailbox.push(io, .{ .select = .next }, .forever);
+    _ = thread.mailbox.push(io, .{ .request_selection = 2 }, .forever);
+    try thread.drainMailbox();
+    try testing.expectEqual(2, ud.requested.?);
+    try testing.expectEqual(8, ud.requested_x);
+
+    _ = thread.mailbox.push(io, .{ .select = .next }, .forever);
+    _ = thread.mailbox.push(io, .{ .request_selection = 3 }, .forever);
+    try thread.drainMailbox();
+    try testing.expectEqual(3, ud.requested.?);
+    try testing.expectEqual(0, ud.requested_x);
+
+    try thread.changeNeedle("two");
+    _ = thread.mailbox.push(io, .{ .request_selection = 4 }, .forever);
+    try thread.drainMailbox();
+    try testing.expectEqual(3, ud.requested.?);
+}
 
 test {
     const alloc = testing.allocator;

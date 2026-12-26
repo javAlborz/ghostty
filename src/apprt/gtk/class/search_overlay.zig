@@ -208,6 +208,10 @@ pub const SearchOverlay = extern struct {
         /// The search entry widget.
         search_entry: *gtk.SearchEntry,
 
+        /// GTK delays search-changed after an edit. During the delay the
+        /// highlighted match still belongs to the previous query.
+        pending_edit: bool = false,
+
         /// True when a search is active, meaning we should show the overlay.
         active: bool = false,
 
@@ -240,10 +244,15 @@ pub const SearchOverlay = extern struct {
         priv.search_entry.as(gtk.Editable).selectRegion(0, -1);
     }
 
+    pub fn hasPendingEdit(self: *Self) bool {
+        return self.private().pending_edit;
+    }
+
     // Set active status, and update search on activation
     fn setSearchActive(self: *Self, active: bool) void {
         const priv = self.private();
         if (!priv.active and active) {
+            priv.pending_edit = false;
             const text = priv.search_entry.as(gtk.Editable).getText();
             signals.@"search-changed".impl.emit(self, null, .{text}, null);
         }
@@ -254,6 +263,7 @@ pub const SearchOverlay = extern struct {
     pub fn setSearchContents(self: *Self, content: [:0]const u8) void {
         const priv = self.private();
         priv.search_entry.as(gtk.Editable).setText(content);
+        priv.pending_edit = false;
         signals.@"search-changed".impl.emit(self, null, .{content}, null);
     }
 
@@ -322,7 +332,12 @@ pub const SearchOverlay = extern struct {
     //---------------------------------------------------------------
     // Template callbacks
 
+    fn entryChanged(_: *gtk.SearchEntry, self: *Self) callconv(.c) void {
+        self.private().pending_edit = true;
+    }
+
     fn searchChanged(entry: *gtk.SearchEntry, self: *Self) callconv(.c) void {
+        self.private().pending_edit = false;
         const text = entry.as(gtk.Editable).getText();
         signals.@"search-changed".impl.emit(self, null, .{text}, null);
     }
@@ -460,6 +475,7 @@ pub const SearchOverlay = extern struct {
             // Template Callbacks
             class.bindTemplateCallback("stop_search", &stopSearch);
             class.bindTemplateCallback("search_changed", &searchChanged);
+            class.bindTemplateCallback("entry_changed", &entryChanged);
             class.bindTemplateCallback("match_label_closure", &closureMatchLabel);
             class.bindTemplateCallback("next_match", &nextMatch);
             class.bindTemplateCallback("previous_match", &previousMatch);

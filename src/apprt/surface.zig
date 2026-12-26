@@ -157,6 +157,12 @@ pub const Message = union(enum) {
     /// Selected search index change
     search_selected: ?usize,
 
+    /// A snapshot requested by the open_matching binding.
+    open_match: struct {
+        arena: std.heap.ArenaAllocator,
+        selection: terminal.search.Thread.Event.Selection,
+    },
+
     /// Renderer pushed a new frame, redraw this surface.
     redraw,
 
@@ -168,6 +174,7 @@ pub const Message = union(enum) {
             .kitty_clipboard_write => |v| v.destroy(),
             .clipboard_write => |v| v.req.deinit(),
             .pwd_change => |v| v.deinit(),
+            .open_match => |v| v.arena.deinit(),
             else => {},
         }
     }

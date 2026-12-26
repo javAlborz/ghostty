@@ -425,6 +425,11 @@ pub const Action = union(enum) {
     /// Valid values: `previous`, `next`.
     navigate_search: NavigateSearch,
 
+    /// Open the HTTP or HTTPS URL containing the current search match.
+    /// This does nothing if there is no selected match or the match
+    /// isn't entirely within a single URL.
+    open_matching,
+
     /// Start a search if it isn't started already. This doesn't set any
     /// search terms, but opens the UI for searching.
     start_search,
@@ -1407,6 +1412,7 @@ pub const Action = union(enum) {
             .cursor_key,
             .search,
             .navigate_search,
+            .open_matching,
             .search_selection,
             .start_search,
             .end_search,
@@ -4585,6 +4591,15 @@ test "parse: set_font_size" {
         try testing.expect(binding.action == .set_font_size);
         try testing.expectEqual(13.5, binding.action.set_font_size);
     }
+}
+
+test "parse: open_matching" {
+    const testing = std.testing;
+
+    const binding = try parseSingle("ctrl+alt+o=open_matching");
+    try testing.expect(binding.action == .open_matching);
+    try testing.expectEqual(Action.Scope.surface, binding.action.scope());
+    try testing.expectError(Error.InvalidFormat, parseSingle("a=open_matching:next"));
 }
 
 test "parse: copy to clipboard default" {

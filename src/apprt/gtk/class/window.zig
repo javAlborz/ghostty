@@ -24,6 +24,7 @@ const Application = @import("application.zig").Application;
 const CloseConfirmationDialog = @import("close_confirmation_dialog.zig").CloseConfirmationDialog;
 const SplitTree = @import("split_tree.zig").SplitTree;
 const Surface = @import("surface.zig").Surface;
+const SearchOverlay = @import("search_overlay.zig").SearchOverlay;
 const Tab = @import("tab.zig").Tab;
 const DebugWarning = @import("debug_warning.zig").DebugWarning;
 const CommandPalette = @import("command_palette.zig").CommandPalette;
@@ -420,6 +421,7 @@ pub const Window = extern struct {
             .init("paste", actionPaste, null),
             .init("reset", actionReset, null),
             .init("clear", actionClear, null),
+            .init("open-matching", actionOpenMatching, null),
             // TODO: accept the surface that toggled the command palette
             .init("toggle-command-palette", actionToggleCommandPalette, null),
             .init("toggle-inspector", actionToggleInspector, null),
@@ -2256,6 +2258,24 @@ pub const Window = extern struct {
         self: *Window,
     ) callconv(.c) void {
         self.performBindingAction(.clear_screen);
+    }
+
+    fn actionOpenMatching(
+        _: *gio.SimpleAction,
+        _: ?*glib.Variant,
+        self: *Window,
+    ) callconv(.c) void {
+        // A focused search entry can belong to a different split than
+        // the last focused terminal.
+        const focus = self.as(gtk.Window).getFocus() orelse return;
+        if (ext.getAncestor(SearchOverlay, focus)) |overlay| {
+            if (overlay.hasPendingEdit()) return;
+        }
+        const surface = ext.getAncestor(Surface, focus) orelse return;
+        const core_surface = surface.core() orelse return;
+        _ = core_surface.performBindingAction(.open_matching) catch |err| {
+            log.warn("unable to perform open_matching action err={}", .{err});
+        };
     }
 
     fn actionRingBell(

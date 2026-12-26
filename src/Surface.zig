@@ -184,6 +184,9 @@ command_timer: ?std.Io.Timestamp = null,
 /// Search state
 search: ?Search = null,
 
+/// Discard outstanding open requests after the user edits or navigates a search.
+search_revision: usize = 0,
+
 /// Used to rate limit BEL handling.
 last_bell_time: ?std.Io.Timestamp = null,
 
@@ -1237,6 +1240,19 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
                 .{ .selected = v },
             );
         },
+
+        .open_match => |v| {
+            defer v.arena.deinit();
+            if (self.search == null or v.selection.id != self.search_revision) return;
+
+            const url = url: {
+                self.renderer_state.mutex.lockUncancelable(global.io());
+                defer self.renderer_state.mutex.unlock(global.io());
+                break :url try self.searchMatchUrl(v.selection) orelse return;
+            };
+            defer self.alloc.free(url);
+            try self.openUrl(.{ .kind = .unknown, .url = url });
+        },
     }
 }
 
@@ -1517,6 +1533,18 @@ fn searchCallback_(
                 .forever,
             );
             try self.renderer_thread.wakeup.notify();
+        },
+
+        .selection => |selection| {
+            var arena = ArenaAllocator.init(self.alloc);
+            errdefer arena.deinit();
+            var snapshot = selection;
+            snapshot.highlight = try selection.highlight.clone(arena.allocator());
+            snapshot.needle = try arena.allocator().dupe(u8, selection.needle);
+            _ = self.surfaceMailbox().push(.{ .open_match = .{
+                .arena = arena,
+                .selection = snapshot,
+            } }, .forever);
         },
 
         .selected_match => |selected_| {
@@ -4588,6 +4616,56 @@ fn linkAtPin(
     return null;
 }
 
+/// Resolve the visible text of a search result, never a hidden OSC 8 target.
+/// The caller holds the renderer mutex and owns the returned URL.
+fn searchMatchUrl(
+    self: *Surface,
+    result: terminal.search.Thread.Event.Selection,
+) !?[:0]const u8 {
+    const screens = &self.renderer_state.terminal.screens;
+    if (screens.active_key != result.key or
+        screens.generation(result.key) != result.generation) return null;
+
+    // Both the terminal and scrollback can change between the search
+    // thread finding a match and the UI thread handling the keypress.
+    const screen = screens.active;
+    const chunks = result.highlight.chunks.slice();
+    if (chunks.len == 0) return null;
+    for (0..chunks.len) |i| {
+        const chunk = chunks.get(i);
+        if (!screen.pages.nodeIsValid(chunk.node, chunk.serial) or
+            chunk.start >= chunk.end or chunk.end > chunk.node.rows()) return null;
+    }
+    const range = result.highlight.untracked();
+    if (range.start.x >= range.start.node.cols() or
+        range.end.x >= range.end.node.cols() or range.end.before(range.start)) return null;
+
+    const link = try self.linkAtPin(range.start, null) orelse return null;
+    if (link.action != .open or !link.selection.contains(screen, range.end)) return null;
+
+    // Text may have been overwritten without replacing the page.
+    const text = try screen.selectionString(self.alloc, .{
+        .sel = terminal.Selection.init(range.start, range.end, false),
+        .trim = false,
+    });
+    defer self.alloc.free(text);
+    if (!std.ascii.eqlIgnoreCase(text, result.needle)) return null;
+
+    const url = try screen.selectionString(self.alloc, .{
+        .sel = link.selection,
+        .trim = false,
+    });
+    // Ghostty's normal link detector also matches local paths and other
+    // URI schemes. This action only opens web URLs.
+    if (std.Uri.parse(url)) |uri| {
+        if (uri.host != null and !uri.host.?.isEmpty() and
+            (std.ascii.eqlIgnoreCase(uri.scheme, "https") or
+                std.ascii.eqlIgnoreCase(uri.scheme, "http"))) return url;
+    } else |_| {}
+    self.alloc.free(url);
+    return null;
+}
+
 /// This returns the mouse mods to consider for link highlighting or
 /// other purposes taking into account when shift is pressed for releasing
 /// the mouse from capture.
@@ -5197,6 +5275,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 break :search;
             }
 
+            self.search_revision +%= 1;
             _ = s.state.mailbox.push(
                 global.io(),
                 .{ .change_needle = try .init(
@@ -5210,6 +5289,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .navigate_search => |nav| {
             const s: *Search = if (self.search) |*s| s else return false;
+            self.search_revision +%= 1;
             _ = s.state.mailbox.push(
                 global.io(),
                 .{ .select = switch (nav) {
@@ -5219,6 +5299,16 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 .forever,
             );
             s.state.wakeup.notify() catch {};
+        },
+
+        .open_matching => {
+            const s = if (self.search) |*s| s else return false;
+            _ = s.state.mailbox.push(
+                global.io(),
+                .{ .request_selection = self.search_revision },
+                .forever,
+            );
+            try s.state.wakeup.notify();
         },
 
         .copy_to_clipboard => |format| {
@@ -6736,6 +6826,82 @@ fn presentSurface(self: *Surface) !void {
 /// not available on a particular platform.
 pub fn getProcessInfo(self: *Surface, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
     return self.io.getProcessInfo(info);
+}
+
+test "open_matching resolves only a web URL containing the entire match" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    try oni.testing.ensureInit();
+    const spec: input.Link = .{
+        .regex = configpkg.url.regex,
+        .action = .open,
+        .highlight = .{ .hover_mods = input.ctrlOrSuper(.{}) },
+    };
+    var links = [_]DerivedConfig.Link{.{
+        .regex = try spec.oniRegex(),
+        .action = spec.action,
+        .highlight = spec.highlight,
+    }};
+    defer links[0].regex.deinit();
+
+    const surface = try alloc.create(Surface);
+    defer alloc.destroy(surface);
+    surface.alloc = alloc;
+    surface.config.links = &links;
+
+    for ([_]struct {
+        output: []const u8,
+        needle: []const u8 = "4821",
+        expected: ?[]const u8 = null,
+    }{
+        // The URL and the match itself wrap onto a second row.
+        .{ .output = "(https://ci.test/4821)", .expected = "https://ci.test/4821" },
+        .{ .output = "http://a.test/4821 http://b.test/4821", .expected = "http://b.test/4821" },
+        .{ .output = "https://ci.test/RUN", .needle = "run", .expected = "https://ci.test/RUN" },
+        .{ .output = "https://ci.test/4821 4821" },
+        .{ .output = "https://ci.test/4821 next", .needle = "4821 next" },
+        .{ .output = "file:///tmp/4821" },
+        .{ .output = "ssh://example.com/4821" },
+        .{ .output = "/tmp/4821.txt" },
+        .{ .output = "\x1b]8;;https://ci.test/\x07label 4821\x1b]8;;\x07" },
+    }) |case| {
+        var t: terminal.Terminal = try .init(testing.io, alloc, .{ .cols = 19, .rows = 5 });
+        defer t.deinit(alloc);
+        surface.renderer_state.terminal = &t;
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice(case.output);
+
+        var search: terminal.search.Terminal = try .init(alloc, case.needle);
+        defer search.deinit(&t);
+        try testing.expect(try search.select(&t, .next, .none));
+        const result: terminal.search.Thread.Event.Selection = .{
+            .id = 1,
+            .key = search.active_key,
+            .generation = t.screens.generation(search.active_key),
+            .highlight = search.activeScreenSearch().?.selectedMatch().?,
+            .needle = case.needle,
+        };
+        const url = try surface.searchMatchUrl(result);
+        defer if (url) |value| alloc.free(value);
+        if (case.expected) |expected| {
+            try testing.expectEqualStrings(expected, url orelse return error.MissingUrl);
+        } else {
+            try testing.expect(url == null);
+            continue;
+        }
+
+        surface.config.links = &.{};
+        try testing.expect(try surface.searchMatchUrl(result) == null);
+        surface.config.links = &links;
+        _ = try t.switchScreen(.alternate);
+        try testing.expect(try surface.searchMatchUrl(result) == null);
+        _ = try t.switchScreen(.primary);
+        stream.nextSlice("\x1b[H\x1b[2Jhttps://ci.test/other");
+        try testing.expect(try surface.searchMatchUrl(result) == null);
+        t.fullReset();
+        try testing.expect(try surface.searchMatchUrl(result) == null);
+    }
 }
 
 test "queueIo frees allocated writes in readonly mode" {

@@ -160,7 +160,8 @@ pub const Message = union(enum) {
     /// A snapshot requested by the open_matching binding.
     open_match: struct {
         arena: std.heap.ArenaAllocator,
-        selection: terminal.search.Thread.Event.Selection,
+        id: usize,
+        selection: ?terminal.search.Thread.Event.Selection,
     },
 
     /// Renderer pushed a new frame, redraw this surface.

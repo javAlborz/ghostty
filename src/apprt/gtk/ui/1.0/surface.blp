@@ -184,6 +184,11 @@ Overlay terminal_page {
 
   [overlay]
   $GhosttySearchOverlay search_overlay {
+    EventControllerKey {
+      propagation-phase: capture;
+      key-pressed => $search_key_pressed();
+    }
+
     stop-search => $search_stop();
     search-changed => $search_changed();
     next-match => $search_next_match();

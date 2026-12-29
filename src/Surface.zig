@@ -184,8 +184,8 @@ command_timer: ?std.Io.Timestamp = null,
 /// Search state
 search: ?Search = null,
 
-/// Discard outstanding open requests after the user edits or navigates a search.
-search_revision: usize = 0,
+/// Unique across searches so a late reply cannot affect a new search.
+search_request_id: usize = 0,
 
 /// Used to rate limit BEL handling.
 last_bell_time: ?std.Io.Timestamp = null,
@@ -213,6 +213,28 @@ pub const InputEffect = enum {
 const Search = struct {
     state: terminal.search.Thread,
     thread: std.Thread,
+
+    /// Binding chains run synchronously, but the selected match arrives
+    /// from the search thread. Keep it alive until the request completes.
+    pending_open: ?PendingOpen = null,
+
+    const PendingOpen = struct {
+        id: usize,
+        end_search: bool = false,
+    };
+
+    fn deferEnd(self: *Search) bool {
+        const request = if (self.pending_open) |*v| v else return false;
+        request.end_search = true;
+        return true;
+    }
+
+    fn takeOpen(self: *Search, id: usize) ?PendingOpen {
+        const request = self.pending_open orelse return null;
+        if (request.id != id) return null;
+        self.pending_open = null;
+        return request;
+    }
 
     pub fn deinit(self: *Search) void {
         // Notify the thread to stop
@@ -1243,12 +1265,18 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
 
         .open_match => |v| {
             defer v.arena.deinit();
-            if (self.search == null or v.selection.id != self.search_revision) return;
+            const s = if (self.search) |*s| s else return;
+            const request = s.takeOpen(v.id) orelse return;
 
+            // End even when there was no selection or the URL is stale.
+            defer if (request.end_search and v.id == self.search_request_id) {
+                self.endSearch() catch |err| log.warn("end search failed err={}", .{err});
+            };
+            const selection = v.selection orelse return;
             const url = url: {
                 self.renderer_state.mutex.lockUncancelable(global.io());
                 defer self.renderer_state.mutex.unlock(global.io());
-                break :url try self.searchMatchUrl(v.selection) orelse return;
+                break :url try self.searchMatchUrl(selection) orelse return;
             };
             defer self.alloc.free(url);
             try self.openUrl(.{ .kind = .unknown, .url = url });
@@ -1535,16 +1563,20 @@ fn searchCallback_(
             try self.renderer_thread.wakeup.notify();
         },
 
-        .selection => |selection| {
+        .selection => |response| {
             var arena = ArenaAllocator.init(self.alloc);
-            errdefer arena.deinit();
-            var snapshot = selection;
-            snapshot.highlight = try selection.highlight.clone(arena.allocator());
-            snapshot.needle = try arena.allocator().dupe(u8, selection.needle);
-            _ = self.surfaceMailbox().push(.{ .open_match = .{
+            var snapshot: ?terminal.search.Thread.Event.Selection = null;
+            // Always complete the request, even on an allocation failure.
+            defer _ = self.surfaceMailbox().push(.{ .open_match = .{
                 .arena = arena,
+                .id = response.id,
                 .selection = snapshot,
             } }, .forever);
+            const match = response.match orelse return;
+            var copy = match;
+            copy.highlight = try match.highlight.clone(arena.allocator());
+            copy.needle = try arena.allocator().dupe(u8, match.needle);
+            snapshot = copy;
         },
 
         .selected_match => |selected_| {
@@ -2815,6 +2847,19 @@ pub fn keyEventIsBinding(
     self: *Surface,
     event_orig: input.KeyEvent,
 ) ?input.Binding.Flags {
+    const entry = self.keyEventBinding(event_orig) orelse return null;
+    return switch (entry.value_ptr.*) {
+        .leader => .{},
+        inline .leaf, .leaf_chained => |v| v.flags,
+    };
+}
+
+/// Look up a binding without executing it. The entry borrows the active
+/// key table and must not be retained across binding or config changes.
+pub fn keyEventBinding(
+    self: *Surface,
+    event_orig: input.KeyEvent,
+) ?input.Binding.Set.Entry {
     // Apply key remappings for consistency with keyCallback
     var event = event_orig;
     if (self.config.key_remaps.isRemapped(event_orig.mods)) {
@@ -2826,31 +2871,14 @@ pub fn keyEventIsBinding(
         .press, .repeat => {},
     }
 
-    // Look up our entry
-    const entry: input.Binding.Set.Entry = entry: {
-        // If we're in a sequence, check the sequence set
-        if (self.keyboard.sequence_set) |set| {
-            break :entry set.getEvent(event) orelse return null;
-        }
+    if (self.keyboard.sequence_set) |set| return set.getEvent(event);
 
-        // Check active key tables (inner-most to outer-most)
-        const table_items = self.keyboard.table_stack.items;
-        for (0..table_items.len) |i| {
-            const rev_i: usize = table_items.len - 1 - i;
-            if (table_items[rev_i].set.getEvent(event)) |entry| {
-                break :entry entry;
-            }
-        }
-
-        // Check the root set
-        break :entry self.config.keybind.set.getEvent(event) orelse return null;
-    };
-
-    // Return flags based on the
-    return switch (entry.value_ptr.*) {
-        .leader => .{},
-        inline .leaf, .leaf_chained => |v| v.flags,
-    };
+    // Check active key tables (inner-most to outer-most), then the root.
+    const tables = self.keyboard.table_stack.items;
+    for (0..tables.len) |i| {
+        if (tables[tables.len - 1 - i].set.getEvent(event)) |entry| return entry;
+    }
+    return self.config.keybind.set.getEvent(event);
 }
 
 /// Called for any key events. This handles keybindings, encoding and
@@ -4640,6 +4668,9 @@ fn searchMatchUrl(
     if (range.start.x >= range.start.node.cols() or
         range.end.x >= range.end.node.cols() or range.end.before(range.start)) return null;
 
+    if (terminal.search.Thread.Event.Selection.wordHash(screen, result.highlight) != result.word_hash)
+        return null;
+
     const link = try self.linkAtPin(range.start, null) orelse return null;
     if (link.action != .open or !link.selection.contains(screen, range.end)) return null;
 
@@ -5072,6 +5103,16 @@ fn showMouse(self: *Surface) void {
     };
 }
 
+fn endSearch(self: *Surface) !void {
+    if (self.search) |*s| {
+        s.deinit();
+        self.search = null;
+    }
+
+    // Let the UI clear stale state even when there is no active search.
+    _ = try self.rt_app.performAction(.{ .surface = self }, .end_search, {});
+}
+
 /// Perform a binding action. A binding is a keybinding. This function
 /// must be called from the GUI thread.
 ///
@@ -5219,22 +5260,9 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
         },
 
         .end_search => {
-            // We only return that this was performed if we actually
-            // stopped a search, but we also send the apprt end_search so
-            // that GUIs can clean up stale stuff.
+            if (self.search) |*s| if (s.deferEnd()) return true;
             const performed = self.search != null;
-
-            if (self.search) |*s| {
-                s.deinit();
-                self.search = null;
-            }
-
-            _ = try self.rt_app.performAction(
-                .{ .surface = self },
-                .end_search,
-                {},
-            );
-
+            try self.endSearch();
             return performed;
         },
 
@@ -5275,7 +5303,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                 break :search;
             }
 
-            self.search_revision +%= 1;
+            s.pending_open = null;
             _ = s.state.mailbox.push(
                 global.io(),
                 .{ .change_needle = try .init(
@@ -5289,7 +5317,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .navigate_search => |nav| {
             const s: *Search = if (self.search) |*s| s else return false;
-            self.search_revision +%= 1;
+            s.pending_open = null;
             _ = s.state.mailbox.push(
                 global.io(),
                 .{ .select = switch (nav) {
@@ -5303,12 +5331,15 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
         .open_matching => {
             const s = if (self.search) |*s| s else return false;
+            if (s.pending_open != null) return true;
+            self.search_request_id +%= 1;
             _ = s.state.mailbox.push(
                 global.io(),
-                .{ .request_selection = self.search_revision },
+                .{ .request_selection = self.search_request_id },
                 .forever,
             );
             try s.state.wakeup.notify();
+            s.pending_open = .{ .id = self.search_request_id };
         },
 
         .copy_to_clipboard => |format| {
@@ -6828,6 +6859,22 @@ pub fn getProcessInfo(self: *Surface, comptime info: ProcessInfo) ?ProcessInfo.T
     return self.io.getProcessInfo(info);
 }
 
+test "open_matching defers a chained end_search until the matching reply" {
+    const testing = std.testing;
+    var search: Search = .{ .state = undefined, .thread = undefined };
+    try testing.expect(!search.deferEnd());
+
+    search.pending_open = .{ .id = 1 };
+    try testing.expect(search.deferEnd());
+    try testing.expect(search.takeOpen(1).?.end_search);
+    try testing.expect(search.takeOpen(1) == null);
+
+    // A reply from a previous query must not consume a later request.
+    search.pending_open = .{ .id = 2 };
+    try testing.expect(search.takeOpen(1) == null);
+    try testing.expect(!search.takeOpen(2).?.end_search);
+}
+
 test "open_matching resolves only a web URL containing the entire match" {
     const testing = std.testing;
     const alloc = testing.allocator;
@@ -6856,6 +6903,7 @@ test "open_matching resolves only a web URL containing the entire match" {
     }{
         // The URL and the match itself wrap onto a second row.
         .{ .output = "(https://ci.test/4821)", .expected = "https://ci.test/4821" },
+        .{ .output = "https://old.test/4821", .expected = "https://old.test/4821" },
         .{ .output = "http://a.test/4821 http://b.test/4821", .expected = "http://b.test/4821" },
         .{ .output = "https://ci.test/RUN", .needle = "run", .expected = "https://ci.test/RUN" },
         .{ .output = "https://ci.test/4821 4821" },
@@ -6875,12 +6923,13 @@ test "open_matching resolves only a web URL containing the entire match" {
         var search: terminal.search.Terminal = try .init(alloc, case.needle);
         defer search.deinit(&t);
         try testing.expect(try search.select(&t, .next, .none));
+        const highlight = search.activeScreenSearch().?.selectedMatch().?;
         const result: terminal.search.Thread.Event.Selection = .{
-            .id = 1,
             .key = search.active_key,
             .generation = t.screens.generation(search.active_key),
-            .highlight = search.activeScreenSearch().?.selectedMatch().?,
+            .highlight = highlight,
             .needle = case.needle,
+            .word_hash = terminal.search.Thread.Event.Selection.wordHash(t.screens.active, highlight).?,
         };
         const url = try surface.searchMatchUrl(result);
         defer if (url) |value| alloc.free(value);
@@ -6894,6 +6943,12 @@ test "open_matching resolves only a web URL containing the entire match" {
         surface.config.links = &.{};
         try testing.expect(try surface.searchMatchUrl(result) == null);
         surface.config.links = &links;
+        if (std.mem.startsWith(u8, case.output, "https://old.")) {
+            // Same page, match text and coordinates, but a different host.
+            stream.nextSlice("\x1b[1;9Hnew");
+            try testing.expect(try surface.searchMatchUrl(result) == null);
+            stream.nextSlice("\x1b[1;9Hold");
+        }
         _ = try t.switchScreen(.alternate);
         try testing.expect(try surface.searchMatchUrl(result) == null);
         _ = try t.switchScreen(.primary);

@@ -1311,7 +1311,6 @@ pub const Surface = extern struct {
     ) bool {
         //log.warn("keyEvent action={}", .{action});
         const event = ec_key.as(gtk.EventController).getCurrentEvent() orelse return false;
-        const key_event = gobject.ext.cast(gdk.KeyEvent, event) orelse return false;
         const priv = self.private();
 
         // The block below is all related to input method handling. See the function
@@ -1409,10 +1408,67 @@ pub const Surface = extern struct {
         // since we've handled it here.
         defer priv.im_len = 0;
 
+        var text_buf: [4]u8 = undefined;
+        var key_event = self.translateKeyEvent(
+            action,
+            event,
+            keyval,
+            keycode,
+            gtk_mods,
+            &text_buf,
+        ) orelse return false;
+        key_event.composing = priv.im_composing;
+        if (priv.im_len > 0) key_event.utf8 = priv.im_buf[0..priv.im_len];
+
+        // Invoke the core Ghostty logic to handle this input.
+        const surface = priv.core_surface orelse return false;
+        const effect = surface.keyCallback(key_event) catch |err| {
+            log.err("error in key callback err={}", .{err});
+            return false;
+        };
+
+        switch (effect) {
+            .closed => return true,
+            .ignored => {},
+            .consumed => if (action == .press or action == .repeat) {
+                // If we were in the composing state then we reset our context.
+                // We do NOT want to reset if we're not in the composing state
+                // because there is other IME state that we want to preserve,
+                // such as quotation mark ordering for Chinese input.
+                if (priv.im_composing) {
+                    priv.im_context.as(gtk.IMContext).reset();
+                    surface.preeditCallback(null) catch {};
+                }
+
+                // Bell stops ringing when any key is pressed that is used by
+                // the core in any way.
+                self.setBellRinging(false);
+
+                return true;
+            },
+        }
+
+        return false;
+    }
+
+    /// Translate the key independently of the input method. The terminal
+    /// prefers any text committed by its IM context. The search entry has
+    /// its own input method and only needs the event for binding lookup.
+    fn translateKeyEvent(
+        self: *Self,
+        action: input.Action,
+        event: *gdk.Event,
+        keyval: c_uint,
+        keycode: c_uint,
+        gtk_mods: gdk.ModifierType,
+        text_buf: *[4]u8,
+    ) ?input.KeyEvent {
+        const key_event = gobject.ext.cast(gdk.KeyEvent, event) orelse return null;
+
         // Get the keyvals for this event.
         const keyval_unicode = gdk.keyvalToUnicode(keyval);
         const keyval_unicode_unshifted: u21 = gtk_key.keyvalUnicodeUnshifted(
-            priv.render_surface.as(gtk.Widget),
+            self.as(gtk.Widget),
             key_event,
             keycode,
         );
@@ -1450,69 +1506,31 @@ pub const Surface = extern struct {
             break :consumed gtk_key.translateMods(@bitCast(masked));
         };
 
-        // log.debug("key pressed key={} keyval={x} physical_key={} composing={} text_len={} mods={}", .{
-        //     key,
-        //     keyval,
-        //     physical_key,
-        //     priv.im_composing,
-        //     priv.im_len,
-        //     mods,
-        // });
-
-        // If we have no UTF-8 text, we try to convert our keyval to
-        // a text value. We have to do this because GTK will not process
+        // Convert the keyval to a text value. GTK will not process
         // "Ctrl+Shift+1" (on US keyboards) as "Ctrl+!" but instead as "".
         // But the keyval is set correctly so we can at least extract that.
-        if (priv.im_len == 0 and keyval_unicode > 0) im: {
+        var text_len: u3 = 0;
+        if (keyval_unicode > 0) im: {
             if (std.math.cast(u21, keyval_unicode)) |cp| {
                 // We don't want to send control characters as IM
                 // text. Control characters are handled already by
                 // the encoder directly.
                 if (cp < 0x20) break :im;
 
-                if (std.unicode.utf8Encode(cp, &priv.im_buf)) |len| {
-                    priv.im_len = len;
+                if (std.unicode.utf8Encode(cp, text_buf)) |len| {
+                    text_len = len;
                 } else |_| {}
             }
         }
 
-        // Invoke the core Ghostty logic to handle this input.
-        const surface = priv.core_surface orelse return false;
-        const effect = surface.keyCallback(.{
+        return .{
             .action = action,
             .key = physical_key,
             .mods = mods,
             .consumed_mods = consumed_mods,
-            .composing = priv.im_composing,
-            .utf8 = priv.im_buf[0..priv.im_len],
+            .utf8 = text_buf[0..text_len],
             .unshifted_codepoint = keyval_unicode_unshifted,
-        }) catch |err| {
-            log.err("error in key callback err={}", .{err});
-            return false;
         };
-
-        switch (effect) {
-            .closed => return true,
-            .ignored => {},
-            .consumed => if (action == .press or action == .repeat) {
-                // If we were in the composing state then we reset our context.
-                // We do NOT want to reset if we're not in the composing state
-                // because there is other IME state that we want to preserve,
-                // such as quotation mark ordering for Chinese input.
-                if (priv.im_composing) {
-                    priv.im_context.as(gtk.IMContext).reset();
-                    surface.preeditCallback(null) catch {};
-                }
-
-                // Bell stops ringing when any key is pressed that is used by
-                // the core in any way.
-                self.setBellRinging(false);
-
-                return true;
-            },
-        }
-
-        return false;
     }
 
     /// Prompt for a manual title change for the surface.
@@ -3781,6 +3799,62 @@ pub const Surface = extern struct {
         self.setTitleOverride(if (title.len == 0) null else title);
     }
 
+    /// The search entry owns focus, so the terminal's key controller won't
+    /// see these events. Only intercept explicit shortcuts for opening a
+    /// match. All other keys, including ordinary typing, belong to GTK.
+    fn searchKeyPressed(
+        ec_key: *gtk.EventControllerKey,
+        keyval: c_uint,
+        keycode: c_uint,
+        gtk_mods: gdk.ModifierType,
+        self: *Self,
+    ) callconv(.c) c_int {
+        if (!gtk_mods.control_mask and !gtk_mods.alt_mask and !gtk_mods.super_mask) return 0;
+        const surface = self.core() orelse return 0;
+        const event = ec_key.as(gtk.EventController).getCurrentEvent() orelse return 0;
+        var text_buf: [4]u8 = undefined;
+        const key_event = self.translateKeyEvent(
+            .press,
+            event,
+            keyval,
+            keycode,
+            gtk_mods,
+            &text_buf,
+        ) orelse return 0;
+        const entry = surface.keyEventBinding(key_event) orelse return 0;
+        const leaf = searchBinding(entry) orelse return 0;
+        if (self.private().search_overlay.hasPendingEdit()) return 1;
+
+        var performed = false;
+        for (leaf.actionsSlice()) |action| {
+            const result = surface.performBindingAction(action) catch |err| {
+                log.warn("unable to perform search action={t} err={}", .{ action, err });
+                continue;
+            };
+            if (action == .end_search) _ = self.as(gtk.Widget).grabFocus();
+            performed = performed or result;
+        }
+        return @intFromBool(leaf.flags.consumed and (!leaf.flags.performable or performed));
+    }
+
+    // Validate the entire chain before performing any actions. Never
+    // run unrelated terminal bindings while editing the search field.
+    fn searchBinding(entry: input.Binding.Set.Entry) ?input.Binding.Set.GenericLeaf {
+        if (entry.key_ptr.key == .catch_all) return null;
+        const leaf = switch (entry.value_ptr.*) {
+            .leader => return null,
+            inline .leaf, .leaf_chained => |v| v.generic(),
+        };
+        if (leaf.flags.global or leaf.flags.all) return null;
+        var opens_match = false;
+        for (leaf.actionsSlice()) |action| switch (action) {
+            .open_matching => opens_match = true,
+            .navigate_search, .end_search => {},
+            else => return null,
+        };
+        return if (opens_match) leaf else null;
+    }
+
     fn searchStop(_: *SearchOverlay, self: *Self) callconv(.c) void {
         const surface = self.core() orelse return;
         _ = surface.performBindingAction(.end_search) catch |err| {
@@ -4065,6 +4139,7 @@ pub const Surface = extern struct {
             class.bindTemplateCallback("notify_vadjustment", &propVAdjustment);
             class.bindTemplateCallback("should_border_be_shown", &closureShouldBorderBeShown);
             class.bindTemplateCallback("should_unfocused_split_be_shown", &closureShouldUnfocusedSplitBeShown);
+            class.bindTemplateCallback("search_key_pressed", &searchKeyPressed);
             class.bindTemplateCallback("search_stop", &searchStop);
             class.bindTemplateCallback("search_changed", &searchChanged);
             class.bindTemplateCallback("search_next_match", &searchNextMatch);
@@ -5012,6 +5087,25 @@ const Clipboard = struct {
 /// to [0, 100].
 fn computeFraction(progress: u8) f64 {
     return @as(f64, @floatFromInt(std.math.clamp(progress, 0, 100))) / 100.0;
+}
+
+test "open_matching search shortcuts allow navigation and dismissal but no unrelated actions" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var set: input.Binding.Set = .{};
+    defer set.deinit(alloc);
+    const event: input.KeyEvent = .{ .mods = .{ .ctrl = true }, .utf8 = "o" };
+
+    try set.parseAndPut(alloc, "performable:ctrl+o=navigate_search:next");
+    try testing.expect(Surface.searchBinding(set.getEvent(event).?) == null);
+    try set.parseAndPut(alloc, "chain=open_matching");
+    try set.parseAndPut(alloc, "chain=end_search");
+    const leaf = Surface.searchBinding(set.getEvent(event).?).?;
+    try testing.expect(leaf.flags.performable);
+    try testing.expectEqual(3, leaf.actionsSlice().len);
+
+    try set.parseAndPut(alloc, "chain=close_window");
+    try testing.expect(Surface.searchBinding(set.getEvent(event).?) == null);
 }
 
 test "computeFraction" {

@@ -22,6 +22,8 @@ const point = @import("../point.zig");
 const FlattenedHighlight = @import("../highlight.zig").Flattened;
 const UntrackedHighlight = @import("../highlight.zig").Untracked;
 const ScreenSet = @import("../ScreenSet.zig");
+const Screen = @import("../Screen.zig");
+const ScreenFormatter = @import("../formatter.zig").ScreenFormatter;
 const Terminal = @import("../Terminal.zig");
 
 const ScreenSearch = @import("screen.zig").ScreenSearch;
@@ -71,6 +73,15 @@ refresh_active: bool = false,
 /// Search state. Starts as null and is populated when a search is
 /// started (a needle is given).
 search: ?TerminalSearch = null,
+
+/// Only explicit navigation arms a selection. Refreshing search results
+/// can move the highlight or replace the text around the same match.
+selected_context: ?struct {
+    key: ScreenSet.Key,
+    generation: usize,
+    range: UntrackedHighlight,
+    word_hash: u64,
+} = null,
 
 /// The last-notified values used to diff search state into events.
 notify_state: NotifyState = .{},
@@ -253,36 +264,51 @@ fn feedLocked(self: *Thread, s: *TerminalSearch) void {
     s.feed(t, active_dirty);
 }
 
-/// Drain the mailbox.
-fn drainMailbox(self: *Thread) !void {
+/// Wakes can be coalesced. Keep draining after a failed search or navigation
+/// so a queued request still receives a response.
+fn drainMailbox(self: *Thread) void {
     while (self.mailbox.pop(global.io())) |message| {
         log.debug("mailbox message={}", .{message});
         switch (message) {
             .change_needle => |v| {
                 defer v.deinit();
-                try self.changeNeedle(v.slice());
+                self.changeNeedle(v.slice()) catch |err|
+                    log.warn("error changing search err={}", .{err});
             },
-            .select => |v| try self.select(v),
+            .select => |v| self.select(v) catch |err|
+                log.warn("error selecting search match err={}", .{err}),
             .request_selection => |id| {
                 // Process requests in the same order as query and navigation
                 // changes. Only the search thread can read these results.
                 const cb = self.opts.event_cb orelse continue;
-                const s = if (self.search) |*s| s else continue;
-                const screen = s.activeScreenSearch() orelse continue;
-                const match = screen.selectedMatch() orelse continue;
+                // Even an empty response must complete a chained end_search.
                 cb(.{ .selection = .{
                     .id = id,
-                    .key = s.active_key,
-                    .generation = s.screen_generations.get(s.active_key).?,
-                    .highlight = match,
-                    .needle = s.needle(),
+                    .match = self.selectedMatch(),
                 } }, self.opts.event_userdata);
             },
         }
     }
 }
 
+fn selectedMatch(self: *Thread) ?Event.Selection {
+    const ctx = self.selected_context orelse return null;
+    const s = if (self.search) |*s| s else return null;
+    if (ctx.key != s.active_key or
+        ctx.generation != s.screen_generations.get(s.active_key)) return null;
+    const match = (s.activeScreenSearch() orelse return null).selectedMatch() orelse return null;
+    if (!ctx.range.eql(match.untracked())) return null;
+    return .{
+        .key = ctx.key,
+        .generation = ctx.generation,
+        .highlight = match,
+        .needle = s.needle(),
+        .word_hash = ctx.word_hash,
+    };
+}
+
 fn select(self: *Thread, sel: ScreenSearch.Select) !void {
+    self.selected_context = null;
     const s = if (self.search) |*s| s else return;
 
     self.opts.mutex.lockUncancelable(global.io());
@@ -293,6 +319,17 @@ fn select(self: *Thread, sel: ScreenSearch.Select) !void {
         // trigger a callback which will trigger the renderer to wake up
         // so it can be notified the screen scrolled.
         self.notify_state.selected = null;
+
+        const match = s.activeScreenSearch().?.selectedMatch().?;
+        self.selected_context = .{
+            .key = s.active_key,
+            .generation = s.screen_generations.get(s.active_key).?,
+            .range = match.untracked(),
+            .word_hash = Event.Selection.wordHash(
+                self.opts.terminal.screens.active,
+                match,
+            ) orelse return,
+        };
     }
 }
 
@@ -304,6 +341,7 @@ fn changeNeedle(self: *Thread, needle: []const u8) !void {
     if (self.search) |*s| {
         // If our search is unchanged, do nothing.
         if (std.ascii.eqlIgnoreCase(s.needle(), needle)) return;
+        self.selected_context = null;
 
         {
             self.opts.mutex.lockUncancelable(global.io());
@@ -468,8 +506,7 @@ fn wakeupCallback(
 
     // When we wake up, we drain the mailbox. Mailbox producers should
     // wake up our thread after publishing.
-    self.drainMailbox() catch |err|
-        log.warn("error draining mailbox err={}", .{err});
+    self.drainMailbox();
 
     return .rearm;
 }
@@ -552,7 +589,7 @@ pub const Message = union(enum) {
     /// Select a search result.
     select: ScreenSearch.Select,
 
-    /// Return the current selection, if any, with this caller-supplied ID.
+    /// Return the current selection or null with this caller-supplied ID.
     request_selection: usize,
 };
 
@@ -571,21 +608,40 @@ pub const Event = union(enum) {
     /// Selected match changed.
     selected_match: ?SelectedMatch,
 
-    /// Response to request_selection. Both the needle and highlight are
+    /// Response to request_selection. The contents of the match are
     /// borrowed until the callback returns. Validate the page serials and
     /// screen generation under the terminal lock before using any pins.
-    selection: Selection,
+    selection: struct { id: usize, match: ?Selection },
 
     /// Matches in the viewport have changed. The memory is owned by the
     /// search thread and is only valid during the callback.
     viewport_matches: []const FlattenedHighlight,
 
     pub const Selection = struct {
-        id: usize,
         key: ScreenSet.Key,
         generation: usize,
         highlight: FlattenedHighlight,
         needle: []const u8,
+        word_hash: u64,
+
+        /// Preserve punctuation and soft wraps. A search term alone can't
+        /// identify the target when output rewrites the surrounding text.
+        /// Stream the text so navigation doesn't allocate a copy of a
+        /// potentially long word. The caller holds the terminal lock.
+        pub fn wordHash(screen: *Screen, highlight: FlattenedHighlight) ?u64 {
+            const word = screen.selectWord(highlight.startPin(), &.{ ' ', '\t' }) orelse return null;
+            var formatter: ScreenFormatter = .init(screen, .{
+                .emit = .plain,
+                .unwrap = true,
+                .trim = false,
+            });
+            formatter.content = .{ .selection = word };
+            var buf: [256]u8 = undefined;
+            var hash: std.Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &buf);
+            formatter.format(&hash.writer) catch unreachable;
+            hash.writer.flush() catch unreachable;
+            return hash.hasher.final();
+        }
     };
 
     pub const SelectedMatch = struct {
@@ -621,7 +677,7 @@ const TestUserData = struct {
     total: usize = 0,
     selected: ?Event.SelectedMatch = null,
     requested: ?usize = null,
-    requested_x: usize = 0,
+    requested_x: ?usize = null,
     viewport: []FlattenedHighlight = &.{},
 
     fn deinit(self: *Self) void {
@@ -638,7 +694,7 @@ const TestUserData = struct {
             .selected_match => |v| ud.selected = v,
             .selection => |v| {
                 ud.requested = v.id;
-                ud.requested_x = v.highlight.top_x;
+                ud.requested_x = if (v.match) |m| m.highlight.top_x else null;
             },
             .viewport_matches => |v| {
                 for (ud.viewport) |*hl| hl.deinit(testing.allocator);
@@ -656,7 +712,7 @@ const TestUserData = struct {
     }
 };
 
-test "open_matching requests follow navigation and require a selected match" {
+test "open_matching requests follow navigation and always complete" {
     const alloc = testing.allocator;
     const io = testing.io;
     var mutex: std.Io.Mutex = .init;
@@ -678,25 +734,27 @@ test "open_matching requests follow navigation and require a selected match" {
 
     try thread.changeNeedle("one");
     _ = thread.mailbox.push(io, .{ .request_selection = 1 }, .forever);
-    try thread.drainMailbox();
-    try testing.expectEqual(null, ud.requested);
+    thread.drainMailbox();
+    try testing.expectEqual(1, ud.requested.?);
+    try testing.expectEqual(null, ud.requested_x);
 
     _ = thread.mailbox.push(io, .{ .select = .next }, .forever);
     _ = thread.mailbox.push(io, .{ .request_selection = 2 }, .forever);
-    try thread.drainMailbox();
+    thread.drainMailbox();
     try testing.expectEqual(2, ud.requested.?);
-    try testing.expectEqual(8, ud.requested_x);
+    try testing.expectEqual(8, ud.requested_x.?);
 
     _ = thread.mailbox.push(io, .{ .select = .next }, .forever);
     _ = thread.mailbox.push(io, .{ .request_selection = 3 }, .forever);
-    try thread.drainMailbox();
+    thread.drainMailbox();
     try testing.expectEqual(3, ud.requested.?);
-    try testing.expectEqual(0, ud.requested_x);
+    try testing.expectEqual(0, ud.requested_x.?);
 
     try thread.changeNeedle("two");
     _ = thread.mailbox.push(io, .{ .request_selection = 4 }, .forever);
-    try thread.drainMailbox();
-    try testing.expectEqual(3, ud.requested.?);
+    thread.drainMailbox();
+    try testing.expectEqual(4, ud.requested.?);
+    try testing.expectEqual(null, ud.requested_x);
 }
 
 test {

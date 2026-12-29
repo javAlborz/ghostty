@@ -427,7 +427,8 @@ pub const Action = union(enum) {
 
     /// Open the HTTP or HTTPS URL containing the current search match.
     /// This does nothing if there is no selected match or the match
-    /// isn't entirely within a single URL.
+    /// isn't entirely within a single URL. Chain `end_search` to dismiss
+    /// the search after attempting to open the match.
     open_matching,
 
     /// Start a search if it isn't started already. This doesn't set any
